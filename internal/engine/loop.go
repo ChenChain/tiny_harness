@@ -5,120 +5,147 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 
-	context2 "github.com/ChenChain/tiny_harness/internal/context"
-	"github.com/ChenChain/tiny_harness/internal/provider"
-	"github.com/ChenChain/tiny_harness/internal/schema"
-	"github.com/ChenChain/tiny_harness/internal/tools"
+	ctxpkg "github.com/yourname/go-tiny-claw/internal/context"
+	"github.com/yourname/go-tiny-claw/internal/provider"
+	"github.com/yourname/go-tiny-claw/internal/schema"
+	"github.com/yourname/go-tiny-claw/internal/tools"
 )
 
 type AgentEngine struct {
 	provider       provider.LLMProvider
 	registry       tools.Registry
-	WorkDir        string
-	EnableThinking bool                     // 【新增】慢思考模式开关, Two-Stage ReAct 循环
-	composer       *context2.PromptComposer // 【新增】引擎持有 Composer 实例
+	EnableThinking bool
+	PlanMode       bool
+	compactor      *ctxpkg.Compactor
+	recovery       *ctxpkg.RecoveryManager
+	injector       *ReminderInjector // 【新增】提醒注入器
 }
 
-func NewAgentEngine(p provider.LLMProvider, r tools.Registry, workDir string, enableThinking bool) *AgentEngine {
+func NewAgentEngine(p provider.LLMProvider, r tools.Registry, enableThinking bool, planMode bool) *AgentEngine {
 	return &AgentEngine{
 		provider:       p,
 		registry:       r,
-		WorkDir:        workDir,
 		EnableThinking: enableThinking,
-		composer:       context2.NewPromptComposer(workDir), // 初始化组装器
+		PlanMode:       planMode,
+		compactor:      ctxpkg.NewCompactor(20000, 6),
+		recovery:       ctxpkg.NewRecoveryManager(),
+		injector:       NewReminderInjector(), // 【初始化注入器】
 	}
 }
 
-// internal/engine/loop.go (续)
+func (e *AgentEngine) Run(ctx context.Context, session *ctxpkg.Session, reporter Reporter) error {
+	log.Printf("[Engine] 唤醒会话 [%s]，锁定工作区: %s (PlanMode: %v)\n", session.ID, session.WorkDir, e.PlanMode)
 
-func (e *AgentEngine) Run(ctx context.Context, userPrompt string, reporter Reporter) error {
-	log.Printf("[Engine] 引擎启动，锁定工作区: %s\n", e.WorkDir)
-
-	// 【核心修改】动态组装 System Prompt，彻底替换掉以前硬编码的面条提示词！
-	systemMsg := e.composer.Build()
-	contextHistory := []schema.Message{systemMsg, {Role: schema.RoleUser, Content: userPrompt}}
-
-	turnCount := 0
+	composer := ctxpkg.NewPromptComposer(session.WorkDir, e.PlanMode)
+	systemMsg := composer.Build()
 
 	for {
-		turnCount++
 		availableTools := e.registry.GetAvailableTools()
+		workingMemory := session.GetWorkingMemory(20)
+
+		var contextHistory []schema.Message
+		contextHistory = append(contextHistory, systemMsg)
+		contextHistory = append(contextHistory, workingMemory...)
+		compactedContext := e.compactor.Compact(contextHistory)
+
+		var currentTurnThinkingContent string
 
 		// ================= Phase 1: Thinking =================
 		if e.EnableThinking {
 			if reporter != nil {
-				// 【触发 Reporter】: 开始慢思考
 				reporter.OnThinking(ctx)
 			}
-
-			thinkResp, err := e.provider.Generate(ctx, contextHistory, nil)
+			thinkResp, err := e.provider.Generate(ctx, compactedContext, nil)
 			if err != nil {
-				return fmt.Errorf("Thinking 生成失败: %w", err)
+				return fmt.Errorf("Thinking 阶段失败: %w", err)
 			}
 			if thinkResp.Content != "" {
-				contextHistory = append(contextHistory, *thinkResp)
+				currentTurnThinkingContent = thinkResp.Content
+				compactedContext = append(compactedContext, *thinkResp)
 			}
 		}
 
 		// ================= Phase 2: Action =================
-		actionResp, err := e.provider.Generate(ctx, contextHistory, availableTools)
+		actionResp, err := e.provider.Generate(ctx, compactedContext, availableTools)
 		if err != nil {
-			return fmt.Errorf("Action 生成失败: %w", err)
+			return fmt.Errorf("Action 阶段失败: %w", err)
 		}
 
-		contextHistory = append(contextHistory, *actionResp)
+		finalAssistantMsg := schema.Message{
+			Role:      schema.RoleAssistant,
+			Content:   strings.TrimSpace(currentTurnThinkingContent + "\n" + actionResp.Content),
+			ToolCalls: actionResp.ToolCalls,
+		}
+		session.Append(finalAssistantMsg)
 
 		if actionResp.Content != "" && reporter != nil {
-			// 【触发 Reporter】: 输出阶段性总结或最终回复
 			reporter.OnMessage(ctx, actionResp.Content)
 		}
 
-		// ================= 执行退出与并发控制 =================
 		if len(actionResp.ToolCalls) == 0 {
 			break
 		}
 
+		// ================= 执行工具并记录 =================
 		observationMsgs := make([]schema.Message, len(actionResp.ToolCalls))
 		var wg sync.WaitGroup
 
+		// 用于收集本轮执行的最后一个工具，供 Reminder 探测器分析
+		// (在真实的工业级架构中，如果并发调用了多个工具，我们可以逐个分析或仅分析报错的那个。这里简化为取第一个)
+		var lastToolCall schema.ToolCall
+		var lastToolResult schema.ToolResult
+
 		for i, toolCall := range actionResp.ToolCalls {
 			wg.Add(1)
-
 			go func(idx int, call schema.ToolCall) {
 				defer wg.Done()
 
 				if reporter != nil {
-					// 【触发 Reporter】: 报告即将在底层执行的工具
 					reporter.OnToolCall(ctx, call.Name, string(call.Arguments))
 				}
 
 				result := e.registry.Execute(ctx, call)
 
+				finalOutput := result.Output
+				if result.IsError {
+					finalOutput = e.recovery.AnalyzeAndInject(call.Name, result.Output)
+				}
+
 				if reporter != nil {
-					// 为了防止大文件读取导致飞书消息过长被截断，我们仅汇报工具执行状态
-					// 注意：传递给大模型的 observationMsgs 依然是完整数据，只是人类看到的 Reporter 是缩略版
-					displayOutput := result.Output
+					displayOutput := finalOutput
 					if len(displayOutput) > 200 {
 						displayOutput = displayOutput[:200] + "... (已截断)"
 					}
-					// 【触发 Reporter】: 汇报工具物理执行的结果
 					reporter.OnToolResult(ctx, call.Name, displayOutput, result.IsError)
 				}
 
 				observationMsgs[idx] = schema.Message{
 					Role:       schema.RoleUser,
-					Content:    result.Output,
+					Content:    finalOutput,
 					ToolCallID: call.ID,
+				}
+
+				// 捕获状态供外部探测器使用
+				if idx == 0 {
+					lastToolCall = call
+					lastToolResult = result
 				}
 			}(i, toolCall)
 		}
-
 		wg.Wait()
 
-		for _, obs := range observationMsgs {
-			contextHistory = append(contextHistory, obs)
+		// 1. 先将普通的工具执行结果存入 Session
+		session.Append(observationMsgs...)
+
+		// 2. 【核心防线】：在准备进入下一轮之前，进行死循环探测！
+		reminderMsg := e.injector.CheckAndInject(lastToolCall, lastToolResult)
+		if reminderMsg != nil {
+			// 如果触发了干预规则，将这条严厉的提醒作为 User 消息，强制追加到 Session 的最末尾！
+			// 大模型在下一轮被唤醒时，第一眼就会看到这句话，从而打破局部执念。
+			session.Append(*reminderMsg)
 		}
 	}
 

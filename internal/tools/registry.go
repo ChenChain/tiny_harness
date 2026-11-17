@@ -9,6 +9,8 @@ import (
 	"github.com/ChenChain/tiny_harness/internal/schema"
 )
 
+type MiddlewareFunc func(ctx context.Context, call schema.ToolCall) (allowed bool, rejectReason string)
+
 // Registry 定义了工具的注册与分发执行接口
 type Registry interface {
 	// GetAvailableTools 返回当前系统挂载的所有可用工具的 Schema
@@ -17,6 +19,7 @@ type Registry interface {
 	// Execute 实际执行模型请求的工具，并返回结果
 	Execute(ctx context.Context, call schema.ToolCall) schema.ToolResult
 	Register(tool BaseTool)
+	Use(mw MiddlewareFunc) // 【新增】全局 Middleware 挂载点
 }
 
 // BaseTool 是所有具体工具必须实现的通用接口
@@ -35,14 +38,17 @@ type BaseTool interface {
 // registryImpl 是 Registry 接口的默认实现
 type registryImpl struct {
 	// 使用 map 以工具的 Name 作为 Key 进行快速 O(1) 路由查找
-	tools map[string]BaseTool
+	tools       map[string]BaseTool
+	middlewares []MiddlewareFunc // 【新增】保存挂载的中间件链
 }
 
 func NewRegistry() Registry {
 	return &registryImpl{
-		tools: make(map[string]BaseTool),
+		tools:       make(map[string]BaseTool),
+		middlewares: make([]MiddlewareFunc, 0),
 	}
 }
+func (r *registryImpl) Use(mw MiddlewareFunc) { r.middlewares = append(r.middlewares, mw) }
 
 func (r *registryImpl) Register(tool BaseTool) {
 	name := tool.Name()
@@ -62,26 +68,35 @@ func (r *registryImpl) GetAvailableTools() []schema.ToolDefinition {
 }
 
 func (r *registryImpl) Execute(ctx context.Context, call schema.ToolCall) schema.ToolResult {
-	// 1. 路由查找：如果在注册表中找不到该工具，这是模型产生了幻觉，直接向模型抛出错误
+	// 1. 路由查找
 	tool, exists := r.tools[call.Name]
 	if !exists {
-		errMsg := fmt.Sprintf("Error: 系统中不存在名为 '%s' 的工具。", call.Name)
 		return schema.ToolResult{
 			ToolCallID: call.ID,
-			Output:     errMsg,
-			IsError:    true, // 标记为错误，模型看到后会尝试纠正
+			Output:     fmt.Sprintf("Error: 系统中不存在名为 '%s' 的工具。", call.Name),
+			IsError:    true,
 		}
 	}
 
-	// 2. 执行工具逻辑：将原始的 JSON 字节流直接丢给具体工具
-	output, err := tool.Execute(ctx, call.Arguments)
+	// 2. 【核心防御】在执行底层逻辑前，依次运行所有的 Middleware
+	for _, mw := range r.middlewares {
+		allowed, reason := mw(ctx, call)
+		if !allowed {
+			log.Printf("[Registry] ⚠️ 工具 %s 被 Middleware 拦截: %s\n", call.Name, reason)
+			return schema.ToolResult{
+				ToolCallID: call.ID,
+				Output:     fmt.Sprintf("执行被系统拦截。原因: %s", reason),
+				IsError:    true, // 必须返回 Error，强制大模型阅读拒绝理由
+			}
+		}
+	}
 
-	// 3. 封装结果：将执行结果或底层物理错误封装后返回给 Main Loop
+	// 3. 执行工具逻辑 (如果所有 Middleware 都放行了)
+	output, err := tool.Execute(ctx, call.Arguments)
 	if err != nil {
-		errMsg := fmt.Sprintf("Error executing %s: %v", call.Name, err)
 		return schema.ToolResult{
 			ToolCallID: call.ID,
-			Output:     errMsg,
+			Output:     fmt.Sprintf("Error executing %s: %v", call.Name, err),
 			IsError:    true,
 		}
 	}

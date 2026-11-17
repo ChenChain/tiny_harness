@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"os"
@@ -9,18 +10,21 @@ import (
 	"github.com/ChenChain/tiny_harness/internal/engine"
 	"github.com/ChenChain/tiny_harness/internal/feishu"
 	"github.com/ChenChain/tiny_harness/internal/provider"
+	"github.com/ChenChain/tiny_harness/internal/schema"
 	"github.com/ChenChain/tiny_harness/internal/tools"
 	"github.com/larksuite/oapi-sdk-go/v3/core/httpserverext"
 )
 
-func main() {
-	// 1. 初始化引擎依赖
-	workDir, _ := os.Getwd()
+// cmd/claw/main.go
 
-	// 默认使用智谱 GLM-4
+func main() {
 	if os.Getenv("ZHIPU_API_KEY") == "" {
 		log.Fatal("请先导出 ZHIPU_API_KEY 环境变量")
 	}
+
+	workDir, _ := os.Getwd()
+	workDir += "/workspace"
+
 	llmProvider := provider.NewZhipuOpenAIProvider("glm-4.5-air")
 
 	registry := tools.NewRegistry()
@@ -29,12 +33,36 @@ func main() {
 	registry.Register(tools.NewBashTool(workDir))
 	registry.Register(tools.NewEditFileTool(workDir))
 
-	// 开启慢思考
-	eng := engine.NewAgentEngine(llmProvider, registry, workDir, true)
+	eng := engine.NewAgentEngine(llmProvider, registry, false, false)
 
-	// 2. 初始化飞书 Bot 调度器
-	bot := feishu.NewFeishuBot(eng)
+	// 假设一个bot绑定一个session
+	sessionID := "test_command_intercept_001"
+	sess := ctxpkg.GlobalSessionMgr.GetOrCreate(sessionID, workDir)
+	sess.Append(schema.Message{Role: schema.RoleUser, Content: ""})
+
+	bot := feishu.NewFeishuBot(eng, sess)
 	handler := httpserverext.NewEventHandlerFunc(bot.GetEventDispatcher())
+
+	// 【核心注入】注册安全拦截 Middleware
+	registry.Use(func(ctx context.Context, call schema.ToolCall) (bool, string) {
+		argsStr := string(call.Arguments)
+
+		// 检查是否命中高危特征库
+		if feishu.IsDangerousCommand(call.Name, argsStr) {
+			taskID := call.ID // 使用大模型生成的唯一 ToolCallID 作为 TaskID
+
+			// 挂起当前协程，发送消息给飞书，死死等待人类的审批！
+			allowed, reason := feishu.GlobalApprovalMgr.WaitForApproval(taskID, call.Name, argsStr, bot.Reporter())
+
+			if !allowed {
+				return false, reason // 拒绝，将理由传回给大模型
+			}
+			return true, "" // 同意，放行底层工具
+		}
+
+		// 没命中黑名单，直接 YOLO 放行
+		return true, ""
+	})
 
 	// 3. 注册路由并启动 HTTP 服务
 	http.HandleFunc("/webhook/event", handler)
