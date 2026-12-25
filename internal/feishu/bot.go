@@ -76,11 +76,11 @@ type FeishuBot struct {
 	appID     string
 	appSecret string
 	engine    *engine.AgentEngine
-	sess      *ctxpkg.Session // 新增session信息
+	sess      *engine.Session // 新增session信息
 	r         *FeishuReporter // 新增实现Reporter接口的FeishuReporter实例
 }
 
-func NewFeishuBot(eng *engine.AgentEngine, sess *ctxpkg.Session) *FeishuBot {
+func NewFeishuBot(eng *engine.AgentEngine, sess *engine.Session) *FeishuBot {
 	appID := os.Getenv("FEISHU_APP_ID")
 	appSecret := os.Getenv("FEISHU_APP_SECRET")
 
